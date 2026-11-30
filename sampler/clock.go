@@ -166,6 +166,15 @@ func maxDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
+// Version is the clock-set revision: it increments once per distinct anchor
+// accepted. Calibration decisions record it so checkpoints and replays can
+// verify they are adjudicating against the same clock state.
+func (c *ClockSet) Version() uint64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.version
+}
+
 func (c *ClockSet) Anchors() []ClockAnchor {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

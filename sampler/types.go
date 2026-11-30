@@ -11,18 +11,19 @@ import (
 )
 
 type RawSample struct {
-	Node             string    `json:"node"`
-	CgroupID         uint64    `json:"cgroup_id"`
-	ObservedAt       time.Time `json:"observed_at"`
-	ReceivedAt       time.Time `json:"received_at"`
-	CPUUsageNanos    uint64    `json:"cpu_usage_nanos"`
-	MemoryBytes      uint64    `json:"memory_bytes"`
-	WorkingSetBytes  uint64    `json:"working_set_bytes"`
-	OOMEvents        uint64    `json:"oom_events"`
-	Sequence         uint64    `json:"sequence"`
-	BatchID          string    `json:"batch_id"`
-	AgentVersion     string    `json:"agent_version"`
-	ClockAnchorEpoch uint64    `json:"clock_anchor_epoch"`
+	Node             string      `json:"node"`
+	CgroupID         uint64      `json:"cgroup_id"`
+	ObservedAt       time.Time   `json:"observed_at"`
+	ReceivedAt       time.Time   `json:"received_at"`
+	CPUUsageNanos    uint64      `json:"cpu_usage_nanos"`
+	MemoryBytes      uint64      `json:"memory_bytes"`
+	WorkingSetBytes  uint64      `json:"working_set_bytes"`
+	OOMEvents        uint64      `json:"oom_events"`
+	Sequence         uint64      `json:"sequence"`
+	BatchID          string      `json:"batch_id"`
+	AgentVersion     string      `json:"agent_version"`
+	ClockAnchorEpoch uint64      `json:"clock_anchor_epoch"`
+	ClockFormat      ClockFormat `json:"clock_format,omitempty"`
 }
 
 func (s RawSample) Validate() error {
@@ -47,6 +48,12 @@ func (s RawSample) Validate() error {
 	if s.WorkingSetBytes > s.MemoryBytes && s.MemoryBytes != 0 {
 		return errors.New("working set cannot exceed memory usage")
 	}
+	if !s.ClockFormat.Valid() {
+		return fmt.Errorf("unknown clock format %q", s.ClockFormat)
+	}
+	if s.ClockFormat.OrDefault() == ClockFormatV1Millis && s.ClockAnchorEpoch != 0 {
+		return errors.New("v1 millisecond samples must not carry a clock anchor epoch")
+	}
 	return nil
 }
 
@@ -58,6 +65,7 @@ type Sample struct {
 	Uncertainty    time.Duration        `json:"uncertainty"`
 	IdentityVer    uint64               `json:"identity_version"`
 	CalibrationVer uint64               `json:"calibration_version"`
+	ClockFormat    ClockFormat          `json:"clock_format,omitempty"`
 	IngestedAt     time.Time            `json:"ingested_at"`
 	Replay         bool                 `json:"replay"`
 }
@@ -78,6 +86,9 @@ func (s Sample) Validate() error {
 	}
 	if s.Uncertainty < 0 {
 		return errors.New("clock uncertainty cannot be negative")
+	}
+	if !s.ClockFormat.Valid() {
+		return fmt.Errorf("unknown clock format %q", s.ClockFormat)
 	}
 	return nil
 }

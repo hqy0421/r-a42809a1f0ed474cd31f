@@ -15,11 +15,19 @@ import (
 	"sync"
 )
 
-var frameMagic = [4]byte{'M', 'F', 'R', '2'}
+var (
+	frameMagicV1 = [4]byte{'M', 'F', 'R', '1'}
+	frameMagicV2 = [4]byte{'M', 'F', 'R', '2'}
+)
 
 const (
 	frameHeaderSize = 4 + 1 + 1 + 8 + 4 + 4
-	frameVersion    = byte(2)
+	// FrameVersionV1 is the legacy frame written by old agents: payloads are
+	// V1Sample JSON with a millisecond node clock and no anchor epoch.
+	FrameVersionV1 = byte(1)
+	// FrameVersionV2 is the current frame: payloads carry adjudicated
+	// nanosecond samples with anchor-epoch calibration.
+	FrameVersionV2  = byte(2)
 	maxFramePayload = 8 << 20
 )
 
@@ -108,6 +116,18 @@ func RepairFrameLog(path string) (int64, error) {
 }
 
 func (l *FrameLog) Append(kind FrameType, value any) (LogPosition, error) {
+	return l.append(kind, FrameVersionV2, value)
+}
+
+// AppendV1 writes a legacy-format frame. After a rollback, old agents keep
+// appending v1 frames, so a v1 frame must be valid anywhere in the log —
+// including directly after v2 frames. Only the sequence must stay continuous;
+// the frame version is a per-frame marker, never a log-wide assumption.
+func (l *FrameLog) AppendV1(kind FrameType, value any) (LogPosition, error) {
+	return l.append(kind, FrameVersionV1, value)
+}
+
+func (l *FrameLog) append(kind FrameType, version byte, value any) (LogPosition, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return LogPosition{}, err
@@ -118,7 +138,7 @@ func (l *FrameLog) Append(kind FrameType, value any) (LogPosition, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	sequence := l.sequence + 1
-	encoded := encodeFrame(kind, sequence, payload)
+	encoded := encodeFrame(kind, version, sequence, payload)
 	start := l.offset
 	written, err := l.file.Write(encoded)
 	if err != nil {
@@ -136,10 +156,16 @@ func (l *FrameLog) Append(kind FrameType, value any) (LogPosition, error) {
 	return LogPosition{Offset: start, Sequence: sequence, Digest: fmt.Sprintf("%x", digest[:])}, nil
 }
 
-func encodeFrame(kind FrameType, sequence uint64, payload []byte) []byte {
+func encodeFrame(kind FrameType, version byte, sequence uint64, payload []byte) []byte {
 	header := make([]byte, frameHeaderSize)
-	copy(header[0:4], frameMagic[:])
-	header[4] = frameVersion
+	switch version {
+	case FrameVersionV1:
+		copy(header[0:4], frameMagicV1[:])
+	default:
+		copy(header[0:4], frameMagicV2[:])
+		version = FrameVersionV2
+	}
+	header[4] = version
 	header[5] = byte(kind)
 	binary.BigEndian.PutUint64(header[6:14], sequence)
 	binary.BigEndian.PutUint32(header[14:18], uint32(len(payload)))
@@ -165,12 +191,17 @@ func scanFrames(file *os.File) ([]Frame, int64, error) {
 		if err != nil {
 			return frames, offset, fmt.Errorf("frame header at %d: %w", offset, err)
 		}
-		if !bytes.Equal(header[0:4], frameMagic[:]) {
+		var version byte
+		switch {
+		case bytes.Equal(header[0:4], frameMagicV1[:]):
+			version = FrameVersionV1
+		case bytes.Equal(header[0:4], frameMagicV2[:]):
+			version = FrameVersionV2
+		default:
 			return frames, offset, fmt.Errorf("invalid frame magic at %d", offset)
 		}
-		version := header[4]
-		if version != frameVersion {
-			return frames, offset, fmt.Errorf("unsupported frame version %d at %d", version, offset)
+		if header[4] != version {
+			return frames, offset, fmt.Errorf("frame version %d does not match magic at %d", header[4], offset)
 		}
 		sequence := binary.BigEndian.Uint64(header[6:14])
 		if sequence != prior+1 {

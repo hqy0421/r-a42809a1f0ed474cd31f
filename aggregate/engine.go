@@ -80,6 +80,7 @@ func (e *Engine) Query(query Query) (Result, error) {
 	defer e.mu.RUnlock()
 	result.AggregationVer = e.version
 	window := query.End.Sub(query.Start)
+	perNode := make(map[string]time.Duration)
 	for _, member := range members {
 		expected := overlapLifetime(query.Start, query.End, member.StartedAt, member.FinishedAt)
 		if expected <= 0 {
@@ -98,6 +99,7 @@ func (e *Engine) Query(query Query) (Result, error) {
 		if expected > 0 {
 			evidence.Coverage = float64(covered) / float64(expected)
 		}
+		reliable := false
 		for _, interval := range all {
 			if interval.Reliability != delta.Reliable {
 				evidence.RejectedIntervals++
@@ -107,6 +109,7 @@ func (e *Engine) Query(query Query) (Result, error) {
 			if !ok {
 				continue
 			}
+			reliable = true
 			evidence.CPUUsageNanos += clipped.CPUDeltaNanos
 			evidence.MemoryLastBytes = clipped.MemoryEndBytes
 			if clipped.MemoryPeakBytes > evidence.MemoryPeakBytes {
@@ -124,6 +127,9 @@ func (e *Engine) Query(query Query) (Result, error) {
 		}
 		if evidence.Intervals > 0 {
 			result.ObservedMembers++
+		}
+		if reliable && evidence.Uncertainty > perNode[member.Key.Node] {
+			perNode[member.Key.Node] = evidence.Uncertainty
 		}
 		result.CPUUsageNanos += evidence.CPUUsageNanos
 		result.MemoryLastBytes += evidence.MemoryLastBytes
@@ -160,6 +166,20 @@ func (e *Engine) Query(query Query) (Result, error) {
 	default:
 		result.Status = StatusInsufficient
 		result.Reasons = append(result.Reasons, fmt.Sprintf("coverage %.4f is below required %.4f", result.Coverage, minCoverage))
+	}
+	// Cross-node aggregation is only promoted while the error upper bound
+	// permits: independent node clock domains add their uncertainties, and
+	// beyond the caller's bound the sum is evidence, not a reliable metric.
+	if len(perNode) > 1 {
+		for _, uncertainty := range perNode {
+			result.CrossNodeUncertainty += uncertainty
+		}
+	}
+	if query.MaxUncertainty > 0 && result.CrossNodeUncertainty > query.MaxUncertainty {
+		result.Reasons = append(result.Reasons, fmt.Sprintf("cross-node clock uncertainty %s exceeds aggregation bound %s", result.CrossNodeUncertainty, query.MaxUncertainty))
+		if result.Status == StatusComplete || result.Status == StatusPartial {
+			result.Status = StatusUncertain
+		}
 	}
 	for _, member := range result.Members {
 		if member.Intervals == 0 {

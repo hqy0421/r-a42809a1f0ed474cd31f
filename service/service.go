@@ -145,29 +145,8 @@ func (s *Service) Ingest(batch sampler.Batch) (IngestReport, error) {
 		if _, err := s.Log.Append(sampler.FrameSample, sample); err != nil {
 			return report, err
 		}
-		if err := s.Faults.Hit(FaultAfterLogAppend); err != nil {
+		if err := s.applyAccepted(&report, sample); err != nil {
 			return report, err
-		}
-		if err := s.Faults.Hit(FaultBeforeDeltaApply); err != nil {
-			return report, err
-		}
-		decision := s.Delta.Apply(sample)
-		report.Intervals = append(report.Intervals, decision)
-		if decision.Accepted && decision.Interval != nil {
-			if _, err := s.Aggregate.Add(*decision.Interval); err != nil {
-				return report, err
-			}
-			if _, err := s.Catalog.PutInterval(context.Background(), *decision.Interval); err != nil {
-				return report, err
-			}
-			if err := s.Faults.Hit(FaultAfterAggregateApply); err != nil {
-				return report, err
-			}
-		} else if decision.Advanced && decision.Reason != "" {
-			s.Aggregate.NoteRejected(sample.Instance)
-			if err := s.Catalog.PutRejected(context.Background(), sample.Instance, sample.Raw.Sequence, string(decision.Reason), decision.Detail, sample.ClusterTime); err != nil {
-				return report, err
-			}
 		}
 	}
 	report.LogEnd = s.Log.Position()
@@ -175,7 +154,87 @@ func (s *Service) Ingest(batch sampler.Batch) (IngestReport, error) {
 	return report, nil
 }
 
+// IngestV1 accepts a batch from a legacy agent: millisecond node clock, no
+// anchor epoch. Accepted samples are calibrated with the v1 quantization
+// floor and appended as v1 frames — the log keeps the raw legacy reading and
+// re-adjudicates it deterministically on replay, so v1 and v2 frames may
+// interleave in any order as the fleet is upgraded or rolled back.
+func (s *Service) IngestV1(batch sampler.V1Batch) (IngestReport, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return IngestReport{}, errors.New("service is closed")
+	}
+	before := s.Log.Position()
+	report := IngestReport{LogStart: before}
+	if err := batch.Validate(); err != nil {
+		// Mirror the v2 path: an invalid batch is a rejection report, not a
+		// service error, and nothing is appended.
+		report.Batch = sampler.BatchResult{
+			Node: batch.Node, BatchID: batch.ID,
+			Rejected: []sampler.Rejected{{Reason: sampler.RejectInvalid, Detail: err.Error()}},
+		}
+		report.LogEnd = s.Log.Position()
+		report.Committed = true
+		return report, nil
+	}
+	originals := make(map[uint64]sampler.V1Sample, len(batch.Samples))
+	for _, sample := range batch.Samples {
+		originals[sample.Sequence] = sample
+	}
+	result := s.Receiver.Ingest(batch.Upgrade())
+	report.Batch = result
+	for _, sample := range result.Accepted {
+		// The frame keeps the legacy record, stamped with the envelope id so
+		// a replay can re-adjudicate it without the original batch.
+		legacy := originals[sample.Raw.Sequence]
+		legacy.BatchID = batch.ID
+		if _, err := s.Log.AppendV1(sampler.FrameSample, legacy); err != nil {
+			return report, err
+		}
+		if err := s.applyAccepted(&report, sample); err != nil {
+			return report, err
+		}
+	}
+	report.LogEnd = s.Log.Position()
+	report.Committed = true
+	return report, nil
+}
+
+func (s *Service) applyAccepted(report *IngestReport, sample sampler.Sample) error {
+	if err := s.Faults.Hit(FaultAfterLogAppend); err != nil {
+		return err
+	}
+	if err := s.Faults.Hit(FaultBeforeDeltaApply); err != nil {
+		return err
+	}
+	decision := s.Delta.Apply(sample)
+	report.Intervals = append(report.Intervals, decision)
+	if decision.Accepted && decision.Interval != nil {
+		if _, err := s.Aggregate.Add(*decision.Interval); err != nil {
+			return err
+		}
+		if _, err := s.Catalog.PutInterval(context.Background(), *decision.Interval); err != nil {
+			return err
+		}
+		if err := s.Faults.Hit(FaultAfterAggregateApply); err != nil {
+			return err
+		}
+	} else if decision.Advanced && decision.Reason != "" {
+		s.Aggregate.NoteRejected(sample.Instance)
+		if err := s.Catalog.PutRejected(context.Background(), sample.Instance, sample.Raw.Sequence, string(decision.Reason), decision.Detail, sample.ClusterTime); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Service) Query(query aggregate.Query) (aggregate.Result, error) {
+	if query.MaxUncertainty == 0 {
+		// The service enforces its delta policy bound on cross-node
+		// aggregation unless the caller sets an explicit one.
+		query.MaxUncertainty = s.config.DeltaPolicy.MaxClockUncertainty
+	}
 	if query.Start.Before(s.retention) {
 		result := aggregate.Result{Kind: query.Kind, UID: query.UID, Start: query.Start, End: query.End, Status: aggregate.StatusInsufficient, Reasons: []string{"requested window begins before retained history"}, CalculatedAt: time.Now().UTC()}
 		return result, nil
@@ -191,11 +250,13 @@ func (s *Service) Checkpoint() (history.Manifest, error) {
 	}
 	s.revision++
 	position := s.Log.Position()
+	deltaFrontiers := s.Delta.Frontiers()
 	checkpoint := history.Checkpoint{
 		Schema: history.CurrentSchema, Revision: s.revision, CreatedAt: time.Now().UTC(),
 		CommittedOffset: position.Offset, CommittedSeq: position.Sequence,
-		Identity: s.Registry.Snapshot(), Receiver: s.Receiver.Frontiers(), Delta: s.Delta.Frontiers(),
+		Identity: s.Registry.Snapshot(), Receiver: s.Receiver.Frontiers(), Delta: deltaFrontiers,
 		Aggregate: s.Aggregate.Snapshot(), ClockAnchors: s.Clocks.Anchors(), RetentionStart: s.retention,
+		ClockVersion: s.Clocks.Version(), Calibers: summarizeCalibers(deltaFrontiers),
 	}
 	manifest, err := s.History.Save(checkpoint)
 	if err != nil {
@@ -204,6 +265,32 @@ func (s *Service) Checkpoint() (history.Manifest, error) {
 	}
 	_, _ = s.Log.Append(sampler.FrameCheckpoint, manifest)
 	return manifest, nil
+}
+
+// summarizeCalibers records, per clock caliber, how many delta frontiers the
+// checkpoint adjudicates and the highest calibration version behind them.
+// Both the legacy v1 and anchored v2 calibers are persisted so recovery can
+// prove it replays against the same adjudicated clock state.
+func summarizeCalibers(frontiers []delta.Frontier) []history.CaliberState {
+	byFormat := make(map[sampler.ClockFormat]*history.CaliberState)
+	for _, frontier := range frontiers {
+		format := frontier.Sample.ClockFormat.OrDefault()
+		state, ok := byFormat[format]
+		if !ok {
+			state = &history.CaliberState{Format: format}
+			byFormat[format] = state
+		}
+		state.Frontiers++
+		if frontier.Sample.CalibrationVer > state.CalibrationVer {
+			state.CalibrationVer = frontier.Sample.CalibrationVer
+		}
+	}
+	result := make([]history.CaliberState, 0, len(byFormat))
+	for _, state := range byFormat {
+		result = append(result, *state)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Format < result[j].Format })
+	return result
 }
 
 func (s *Service) Recover() (history.RecoveryReport, error) {
@@ -221,6 +308,9 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 		if _, err := clocks.Add(anchor); err != nil {
 			return report, err
 		}
+	}
+	if checkpoint.ClockVersion != 0 && clocks.Version() != checkpoint.ClockVersion {
+		return report, fmt.Errorf("checkpoint clock version %d conflicts with %d restored anchors", checkpoint.ClockVersion, clocks.Version())
 	}
 	receiver := sampler.NewReceiver(registry, clocks)
 	receiver.RestoreFrontiers(checkpoint.Receiver)
@@ -265,11 +355,28 @@ func (s *Service) Recover() (history.RecoveryReport, error) {
 			}
 		case sampler.FrameSample:
 			var sample sampler.Sample
-			if err := json.Unmarshal(frame.Payload, &sample); err != nil {
-				report.Quarantined++
-				continue
+			if frame.Version == sampler.FrameVersionV1 {
+				// v1 frames store the raw legacy millisecond reading, not an
+				// adjudicated sample. Re-adjudicating against the restored
+				// clock state reproduces the live verdict exactly.
+				var legacy sampler.V1Sample
+				if err := json.Unmarshal(frame.Payload, &legacy); err != nil {
+					report.Quarantined++
+					continue
+				}
+				upgraded, err := receiver.Replay(legacy.Upgrade())
+				if err != nil {
+					report.Quarantined++
+					continue
+				}
+				sample = upgraded
+			} else {
+				if err := json.Unmarshal(frame.Payload, &sample); err != nil {
+					report.Quarantined++
+					continue
+				}
+				sample.Replay = true
 			}
-			sample.Replay = true
 			decision := deltas.Apply(sample)
 			if decision.Accepted && decision.Interval != nil {
 				if _, err := aggregates.Add(*decision.Interval); err != nil {
@@ -296,6 +403,7 @@ func (s *Service) Diagnostics() map[string]any {
 	problems, verifyErr := s.Catalog.Verify(context.Background())
 	return map[string]any{
 		"identity_version":     s.Registry.Version(),
+		"clock_version":        s.Clocks.Version(),
 		"log_position":         position,
 		"receiver_frontiers":   s.Receiver.Frontiers(),
 		"delta_frontiers":      s.Delta.Frontiers(),

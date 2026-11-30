@@ -114,6 +114,7 @@ func (a *Agent) Sample(target Target) (RawSample, error) {
 		WorkingSetBytes: reading.WorkingSetBytes, OOMEvents: reading.OOMEvents,
 		Sequence: a.sequence, AgentVersion: a.config.AgentVersion,
 		ClockAnchorEpoch: target.AnchorEpoch,
+		ClockFormat:      ClockFormatV2Anchor,
 	}
 	a.pending = append(a.pending, sample)
 	a.events = append(a.events, AgentEvent{At: a.now(), Target: target, Sequence: a.sequence, State: "sampled"})

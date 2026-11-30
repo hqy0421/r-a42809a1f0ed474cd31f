@@ -38,6 +38,20 @@ func NewReceiver(registry *identity.Registry, clocks *ClockSet) *Receiver {
 	}
 }
 
+// calibrate converts a raw node timestamp to cluster time. Legacy v1 readings
+// carry an extra quantization floor: a millisecond clock must never be
+// presented as more precise than one millisecond.
+func (r *Receiver) calibrate(raw RawSample) (CalibratedTime, error) {
+	calibrated, err := r.clocks.Convert(raw.Node, raw.ClockAnchorEpoch, raw.ObservedAt)
+	if err != nil {
+		return CalibratedTime{}, err
+	}
+	if raw.ClockFormat.OrDefault() == ClockFormatV1Millis {
+		calibrated.Uncertainty += MillisQuantization
+	}
+	return calibrated, nil
+}
+
 func (r *Receiver) Ingest(batch Batch) BatchResult {
 	result := BatchResult{Node: batch.Node, BatchID: batch.ID}
 	if err := batch.Validate(); err != nil {
@@ -64,7 +78,7 @@ func (r *Receiver) Ingest(batch Batch) BatchResult {
 			result.Rejected = append(result.Rejected, Rejected{Raw: raw, Reason: RejectStaleSequence, Detail: "sequence is at or behind committed frontier"})
 			continue
 		}
-		calibrated, err := r.clocks.Convert(raw.Node, raw.ClockAnchorEpoch, raw.ObservedAt)
+		calibrated, err := r.calibrate(raw)
 		if err != nil {
 			rejected := Rejected{Raw: raw, Reason: RejectClock, Detail: err.Error()}
 			result.Rejected = append(result.Rejected, rejected)
@@ -86,6 +100,7 @@ func (r *Receiver) Ingest(batch Batch) BatchResult {
 			Uncertainty:    calibrated.Uncertainty,
 			IdentityVer:    resolved.Instance.Version,
 			CalibrationVer: calibrated.Version,
+			ClockFormat:    raw.ClockFormat.OrDefault(),
 			IngestedAt:     r.now(),
 		}
 		result.Accepted = append(result.Accepted, sample)
@@ -127,7 +142,7 @@ func (r *Receiver) ReplayQuarantine() BatchResult {
 	r.mu.Unlock()
 	result := BatchResult{BatchID: "quarantine-replay"}
 	for _, item := range pending {
-		calibrated, err := r.clocks.Convert(item.Raw.Node, item.Raw.ClockAnchorEpoch, item.Raw.ObservedAt)
+		calibrated, err := r.calibrate(item.Raw)
 		if err != nil {
 			item.Detail = err.Error()
 			result.Rejected = append(result.Rejected, item)
@@ -144,13 +159,48 @@ func (r *Receiver) ReplayQuarantine() BatchResult {
 			Raw: item.Raw, Instance: resolved.Instance.Key, Workload: resolved.Instance.Workload,
 			ClusterTime: calibrated.Time, Uncertainty: calibrated.Uncertainty,
 			IdentityVer: resolved.Instance.Version, CalibrationVer: calibrated.Version,
-			IngestedAt: r.now(), Replay: true,
+			ClockFormat: item.Raw.ClockFormat.OrDefault(),
+			IngestedAt:  r.now(), Replay: true,
 		})
 	}
 	r.mu.Lock()
 	r.quarantine = append(r.quarantine, result.Rejected...)
 	r.mu.Unlock()
 	return result
+}
+
+// Replay re-adjudicates one raw sample against the current clock and identity
+// state without touching frontiers, duplicate tracking, or quarantine.
+// Recovery uses it for v1 frames, whose payloads store the raw legacy reading
+// rather than an adjudicated sample; given the same anchors and identities the
+// verdict is identical to the live one, which is what makes mixed replay
+// stable.
+func (r *Receiver) Replay(raw RawSample) (Sample, error) {
+	if err := raw.Validate(); err != nil {
+		return Sample{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	calibrated, err := r.calibrate(raw)
+	if err != nil {
+		return Sample{}, err
+	}
+	resolved := r.registry.Resolve(raw.Node, raw.CgroupID, calibrated.Time)
+	if resolved.State != identity.Resolved {
+		return Sample{}, fmt.Errorf("identity unresolved: %s", resolved.Reason)
+	}
+	return Sample{
+		Raw:            raw,
+		Instance:       resolved.Instance.Key,
+		Workload:       resolved.Instance.Workload,
+		ClusterTime:    calibrated.Time,
+		Uncertainty:    calibrated.Uncertainty,
+		IdentityVer:    resolved.Instance.Version,
+		CalibrationVer: calibrated.Version,
+		ClockFormat:    raw.ClockFormat.OrDefault(),
+		IngestedAt:     r.now(),
+		Replay:         true,
+	}, nil
 }
 
 func (r *Receiver) Frontiers() []BatchFrontier {

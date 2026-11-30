@@ -73,6 +73,10 @@ func MigrateV1(path string, resolver LegacyResolver, batchPrefix string) (Migrat
 			CPUUsageNanos: legacy.CPUUsageMicros * 1000, MemoryBytes: legacy.MemoryBytes,
 			WorkingSetBytes: legacy.MemoryBytes, Sequence: legacy.Sequence,
 			BatchID: fmt.Sprintf("%s-%s", batchPrefix, legacy.Node), AgentVersion: "legacy-v1-migration",
+			// Migrated readings came from a millisecond clock; they keep the
+			// v1 caliber so calibration adds the quantization floor instead of
+			// presenting them as exact nanosecond instants.
+			ClockFormat: sampler.ClockFormatV1Millis,
 		}
 		key := resolution.Instance.Key
 		report.Migrated++

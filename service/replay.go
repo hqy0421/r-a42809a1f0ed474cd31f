@@ -60,6 +60,31 @@ func PlanReplay(frames []sampler.Frame, checkpointSequence uint64, registry *ide
 					action.Subject = in.Key.String()
 				}
 			case sampler.FrameSample:
+				if frame.Version == sampler.FrameVersionV1 {
+					var legacy sampler.V1Sample
+					if err := json.Unmarshal(frame.Payload, &legacy); err != nil {
+						action.State = "quarantine"
+						action.Reason = err.Error()
+						plan.Apply--
+						plan.Quarantine++
+					} else {
+						action.Subject = fmt.Sprintf("%s/legacy/%d", legacy.Node, legacy.Sequence)
+						if registry != nil && !hasInstanceFor(registry, legacy.Node, legacy.CgroupID) {
+							action.State = "quarantine"
+							action.Reason = "sample instance is absent from identity state"
+							plan.Apply--
+							plan.Quarantine++
+						}
+					}
+					break
+				}
+				if frame.Version != sampler.FrameVersionV2 {
+					action.State = "quarantine"
+					action.Reason = fmt.Sprintf("unsupported sample frame version %d", frame.Version)
+					plan.Apply--
+					plan.Quarantine++
+					break
+				}
 				var sample sampler.Sample
 				if err := json.Unmarshal(frame.Payload, &sample); err != nil {
 					action.State = "quarantine"
@@ -116,4 +141,17 @@ func (p ReplayPlan) Validate() error {
 		prior = action.Sequence
 	}
 	return nil
+}
+
+// hasInstanceFor reports whether the registry holds any lifetime for the
+// (node, cgroup) pair. v1 frames store raw legacy readings, so the plan
+// cannot resolve a concrete instance without calibrating; this is the
+// advisory equivalent of the v2 instance-presence check.
+func hasInstanceFor(registry *identity.Registry, node string, cgroupID uint64) bool {
+	for _, instance := range registry.Snapshot().Instances {
+		if instance.Key.Node == node && instance.Key.CgroupID == cgroupID {
+			return true
+		}
+	}
+	return false
 }

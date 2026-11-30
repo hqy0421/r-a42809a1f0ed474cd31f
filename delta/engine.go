@@ -77,9 +77,19 @@ func (e *Engine) decide(first, second sampler.Sample) Decision {
 	if duration > e.policy.MaxGap {
 		return Decision{Reason: SequenceGap, Advanced: true, Detail: fmt.Sprintf("sample gap %s exceeds %s", duration, e.policy.MaxGap)}
 	}
+	mixed := first.ClockFormat.OrDefault() != second.ClockFormat.OrDefault()
 	uncertainty := first.Uncertainty + second.Uncertainty
+	// The error upper bound is the only gate, for same-caliber and
+	// mixed-caliber endpoints alike: an interval is aggregated only while the
+	// combined uncertainty stays inside the policy bound and cannot consume
+	// the interval itself. v1 endpoints arrive with their honest millisecond
+	// floor, so a mixed interval is refused exactly when the bound says so.
 	if uncertainty > e.policy.MaxClockUncertainty || uncertainty*2 >= duration {
-		return Decision{Reason: ClockUncertain, Advanced: true, Detail: "combined clock uncertainty consumes interval"}
+		detail := fmt.Sprintf("combined clock uncertainty %s consumes interval %s", uncertainty, duration)
+		if mixed {
+			detail += " (mixed clock calibers)"
+		}
+		return Decision{Reason: ClockUncertain, Advanced: true, Detail: detail}
 	}
 	if second.Raw.CPUUsageNanos < first.Raw.CPUUsageNanos {
 		return Decision{Reason: CounterReset, Advanced: true, Detail: "cumulative cpu counter decreased"}
@@ -105,6 +115,7 @@ func (e *Engine) decide(first, second sampler.Sample) Decision {
 		CPUDeltaNanos: cpuDelta, WallNanos: duration.Nanoseconds(), CPUCores: cores,
 		MemoryStartBytes: first.Raw.MemoryBytes, MemoryEndBytes: second.Raw.MemoryBytes, MemoryPeakBytes: peak,
 		OOMDelta: oomDelta, Uncertainty: uncertainty, Reliability: Reliable,
+		MixedCaliber:    mixed,
 		IdentityVersion: second.IdentityVer, CalibrationVer: second.CalibrationVer, CreatedAt: e.now(),
 	}
 	return Decision{Interval: interval, Accepted: true, Advanced: true, Reason: Reliable}

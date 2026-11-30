@@ -43,9 +43,14 @@ type Interval struct {
 	Uncertainty      time.Duration        `json:"uncertainty"`
 	Reliability      Reliability          `json:"reliability"`
 	Reason           string               `json:"reason,omitempty"`
-	IdentityVersion  uint64               `json:"identity_version"`
-	CalibrationVer   uint64               `json:"calibration_version"`
-	CreatedAt        time.Time            `json:"created_at"`
+	// MixedCaliber marks intervals whose endpoints were adjudicated under
+	// different clock calibers (a legacy v1 millisecond reading on one side,
+	// an anchored v2 nanosecond reading on the other). Such intervals only
+	// exist because the combined uncertainty fit inside the policy bound.
+	MixedCaliber    bool      `json:"mixed_caliber,omitempty"`
+	IdentityVersion uint64    `json:"identity_version"`
+	CalibrationVer  uint64    `json:"calibration_version"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 func (i Interval) Validate() error {

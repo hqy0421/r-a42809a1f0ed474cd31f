@@ -38,6 +38,7 @@ func (s *Server) routes() {
 	s.Mux.HandleFunc("POST /v1/clock-anchors", s.clock)
 	s.Mux.HandleFunc("POST /v1/instances", s.instance)
 	s.Mux.HandleFunc("POST /v1/samples:ingest", s.ingest)
+	s.Mux.HandleFunc("POST /v1/samples:ingest-legacy", s.ingestLegacy)
 	s.Mux.HandleFunc("GET /v1/metrics/{kind}/{uid}", s.metric)
 	s.Mux.HandleFunc("POST /v1/checkpoints", s.checkpoint)
 	s.Mux.HandleFunc("GET /v1/diagnostics", s.diagnostics)
@@ -116,6 +117,31 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, report)
 }
 
+// ingestLegacy accepts batches from pre-upgrade agents. The format is chosen
+// by route and decoded by field presence (observed_millis), never by guessing
+// units from the magnitude of a timestamp.
+func (s *Server) ingestLegacy(w http.ResponseWriter, r *http.Request) {
+	var batch sampler.V1Batch
+	if err := s.decode(r, &batch); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	report, err := s.Service.IngestV1(batch)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, service.ErrInjected) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	status := http.StatusAccepted
+	if len(report.Batch.Rejected) == 0 {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, report)
+}
+
 func (s *Server) metric(w http.ResponseWriter, r *http.Request) {
 	kind := aggregate.QueryKind(r.PathValue("kind"))
 	uid := r.PathValue("uid")
@@ -137,13 +163,21 @@ func (s *Server) metric(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	result, err := s.Service.Query(aggregate.Query{Kind: kind, UID: uid, Start: start, End: end, MinCoverage: coverage})
+	var maxUncertainty time.Duration
+	if raw := r.URL.Query().Get("max_uncertainty"); raw != "" {
+		maxUncertainty, err = time.ParseDuration(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "max_uncertainty must be a duration")
+			return
+		}
+	}
+	result, err := s.Service.Query(aggregate.Query{Kind: kind, UID: uid, Start: start, End: end, MinCoverage: coverage, MaxUncertainty: maxUncertainty})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	status := http.StatusOK
-	if result.Status == aggregate.StatusInsufficient {
+	if result.Status == aggregate.StatusInsufficient || result.Status == aggregate.StatusUncertain {
 		status = http.StatusUnprocessableEntity
 	}
 	if result.Status == aggregate.StatusNoMembers {

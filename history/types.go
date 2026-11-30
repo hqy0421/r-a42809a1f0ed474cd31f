@@ -11,6 +11,16 @@ import (
 
 const CurrentSchema = 2
 
+// CaliberState summarizes, for one clock caliber, how the checkpoint's delta
+// frontiers were adjudicated. Both the legacy v1 millisecond caliber and the
+// anchored v2 caliber are recorded so a recovery can prove it replays against
+// the same adjudicated clock state instead of re-deriving it.
+type CaliberState struct {
+	Format         sampler.ClockFormat `json:"format"`
+	Frontiers      int                 `json:"frontiers"`
+	CalibrationVer uint64              `json:"calibration_version"`
+}
+
 type Checkpoint struct {
 	Schema          int                     `json:"schema"`
 	Revision        uint64                  `json:"revision"`
@@ -22,9 +32,13 @@ type Checkpoint struct {
 	Delta           []delta.Frontier        `json:"delta_frontiers"`
 	Aggregate       aggregate.Snapshot      `json:"aggregate"`
 	ClockAnchors    []sampler.ClockAnchor   `json:"clock_anchors"`
-	RetentionStart  time.Time               `json:"retention_start"`
-	LastMigration   string                  `json:"last_migration,omitempty"`
-	SourceManifest  string                  `json:"source_manifest,omitempty"`
+	// ClockVersion is the adjudicated clock-set revision at checkpoint time;
+	// recovery refuses a checkpoint whose anchors restore a different one.
+	ClockVersion   uint64         `json:"clock_version,omitempty"`
+	Calibers       []CaliberState `json:"clock_calibers,omitempty"`
+	RetentionStart time.Time      `json:"retention_start"`
+	LastMigration  string         `json:"last_migration,omitempty"`
+	SourceManifest string         `json:"source_manifest,omitempty"`
 }
 
 type RecoveryReport struct {
